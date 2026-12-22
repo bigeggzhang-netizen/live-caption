@@ -32,12 +32,20 @@ run.bat small en   强制按英语识别
 
 ```
 系统音频(环回捕获,不经过麦克风)
-  → faster-whisper 本地识别(自动区分日语/英语)
-  → NLLB 本地翻译为简体中文(日/英/韩 -> 简中,CTranslate2 int8)
+  → faster-whisper 识别(自动区分日语/英语,优先走 GPU int8_float16)
+  → NLLB 本地翻译为简体中文(日/英/韩 -> 简中,独立子进程,GPU float16)
   → Tkinter 置顶悬浮窗显示
 ```
 
-无需 torch/GPU,纯 CPU 运行(本机 WDAC 策略会拦截 torch 的 DLL,故翻译走 CTranslate2 路线)。
+- 无需 torch(本机 WDAC/SAC 会拦截 torch 的未签名 DLL),CPU 也能跑,有 NVIDIA GPU 时自动启用。
+- 翻译模型放在独立子进程:本机 CTranslate2 同进程加载第二个 CUDA 模型会触发 cuBLas 加载失败,拆进程规避。
+- 字幕延迟约 1.5~2 秒:识别间隔 1s + 识别 0.2s(GPU)+ 翻译 0.15s。
+
+## 本机特殊修复(其他电脑可跳过)
+
+本机 Smart App Control 按哈希拦截了 pip 版 cuBLAS,且 CTranslate2 不从
+`add_dll_directory` 搜索 CUDA 库。已运行 `fix_cuda_libs.py` 修复:
+换用 NVIDIA 官方 12.8.3.14 版 cuBLAS,并复制到 `ctranslate2` 包目录。
 
 ## 常见问题
 

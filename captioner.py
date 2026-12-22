@@ -13,6 +13,7 @@
 """
 import collections
 import ctypes
+import glob
 import os
 import queue
 import re
@@ -22,33 +23,57 @@ import time
 import tkinter as tk
 
 import numpy as np
-import soundcard as sc
-from faster_whisper import WhisperModel
+
+# 让 CTranslate2 能找到 pip 安装的 CUDA 运行库(cuBLAS/cuDNN),必须在导入 CT2 系库之前执行
+# 注意:必须持有 add_dll_directory 返回的句柄对象,否则会被 GC 立即移除搜索路径
+_dll_handles = [
+    os.add_dll_directory(_p)
+    for _p in glob.glob(os.path.join(sys.prefix, "Lib", "site-packages", "nvidia", "*", "bin"))
+    if os.path.isdir(_p)
+]
+
+import ctranslate2  # noqa: E402
+import soundcard as sc  # noqa: E402
+from faster_whisper import WhisperModel  # noqa: E402
 
 SAMPLE_RATE = 16000
-WINDOW_SEC = 6.0     # 每次送给识别的音频窗口(秒),越大越准但越慢
-STEP_SEC = 3.0       # 每隔多少秒识别一次(延迟的主要来源)
+WINDOW_SEC = 5.0     # 每次送给识别的音频窗口(秒),越大越准但越慢
+STEP_SEC = 1.0       # 识别间隔(秒),即字幕延迟的主要来源
+MIN_STEP_SEC = 0.25  # 识别本身耗时后至少再等的秒数
 DISPLAY_LINES = 2    # 字幕窗保留的行数
 FONT = ("Microsoft YaHei UI", 18)
 FONT_SMALL = ("Microsoft YaHei UI", 11)
 
 MODEL = sys.argv[1] if len(sys.argv) > 1 else "small"
 LANG_OVERRIDE = sys.argv[2] if len(sys.argv) > 2 else None  # 如 en / ja,强制识别语言
+DEBUG = os.environ.get("CAPTION_DEBUG") == "1"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 NLLB_DIR = os.path.join(BASE_DIR, "models", "nllb-ct2")
 
-# ---------------- 语音识别 ----------------
-print(f"[1/3] 加载 Whisper 模型 {MODEL} ...")
-whisper = WhisperModel(MODEL, device="cpu", compute_type="int8")
+# 优先用 GPU;可用环境变量 CAPTION_DEVICE=cpu 强制 CPU
+DEVICE = os.environ.get("CAPTION_DEVICE") or ("cuda" if ctranslate2.get_cuda_device_count() > 0 else "cpu")
+WHISPER_CT = "int8_float16" if DEVICE == "cuda" else "int8"
 
-print("[2/3] 打开系统音频环回捕获 ...")
+# ---------------- 语音识别 ----------------
+say_lock = threading.Lock()
+
+
+def say(msg):
+    with say_lock:
+        print(msg, flush=True)
+
+
+say(f"[1/3] 加载 Whisper 模型 {MODEL} (device={DEVICE}, {WHISPER_CT}) ...")
+whisper = WhisperModel(MODEL, device=DEVICE, compute_type=WHISPER_CT)
+
+say("[2/3] 打开系统音频环回捕获 ...")
 try:
     default_speaker = sc.default_speaker()
     mic = sc.get_microphone(id=str(default_speaker.name), include_loopback=True)
-    print(f"      捕获设备: {default_speaker.name}")
+    say(f"      捕获设备: {default_speaker.name}")
 except Exception as e:
-    print("!! 无法打开音频环回捕获:", e)
-    print("!! 请确认系统有默认扬声器/耳机输出,且当前有音频在播放。")
+    say(f"!! 无法打开音频环回捕获: {e}")
+    say("!! 请确认系统有默认扬声器/耳机输出,且当前有音频在播放。")
     sys.exit(1)
 
 audio_buf = collections.deque(maxlen=int(SAMPLE_RATE * 60))
@@ -58,14 +83,6 @@ total_recorded = 0.0  # 已累计录到的秒数(用于时间对齐去重)
 
 trans_queue = queue.Queue()  # 识别出的新句子 -> 翻译线程
 disp_queue = queue.Queue()   # 原文+译文 -> UI
-
-
-print_lock = threading.Lock()
-
-
-def say(msg):
-    with print_lock:
-        print(msg, flush=True)
 
 
 def capture_thread():
@@ -92,33 +109,40 @@ emitted_until = 0.0
 
 
 def transcribe_loop():
-    """每隔 STEP_SEC 秒取最近 WINDOW_SEC 秒音频做识别,只增量输出新句子。"""
+    """每隔约 STEP_SEC 秒取最近 WINDOW_SEC 秒音频做识别,只增量输出新句子。"""
     global emitted_until
     while not stop_event.is_set():
-        time.sleep(STEP_SEC)
+        t0 = time.time()
         with buf_lock:
             if len(audio_buf) < int(SAMPLE_RATE * WINDOW_SEC):
+                time.sleep(0.5)
                 continue
             audio = np.fromiter(audio_buf, dtype=np.float32)[-int(SAMPLE_RATE * WINDOW_SEC):]
         # 整段静音直接跳过:不给幻觉留机会
         rms = float(np.sqrt(np.mean(np.square(audio))))
         if rms < 0.002:
+            if DEBUG:
+                say(f"  [dbg] 静音窗口 rms={rms:.5f}, buf={len(audio_buf)}")
+            time.sleep(STEP_SEC)
             continue
         win_end = total_recorded
         win_start = win_end - WINDOW_SEC
         try:
+            t1 = time.time()
             segments, info = whisper.transcribe(
                 audio,
                 language=LANG_OVERRIDE or None,   # 自动检测 ja / en(可用参数强制)
                 task="transcribe",
-                vad_filter=True,            # 过滤静音,减少幻觉
+                vad_filter=True,                  # 过滤静音,减少幻觉
                 condition_on_previous_text=False,  # 防止幻觉跨窗口级联
                 log_prob_threshold=-1.0,
                 no_speech_threshold=0.6,
                 beam_size=5,
             )
             new_end = emitted_until
+            n_all = n_kept = 0
             for seg in segments:
+                n_all += 1
                 abs_start = win_start + seg.start
                 abs_end = win_start + seg.end
                 text = seg.text.strip()
@@ -126,6 +150,8 @@ def transcribe_loop():
                     continue
                 # 静音/低置信片段不接受:既不上屏,也不推进时间轴
                 if seg.no_speech_prob > 0.5 or seg.avg_logprob < -1.0:
+                    if DEBUG:
+                        say(f"  [dbg] 过滤片段 no_speech={seg.no_speech_prob:.2f} logprob={seg.avg_logprob:.2f}: {text[:30]}")
                     continue
                 if abs_start < emitted_until - 0.3:   # 已经输出过的部分
                     continue
@@ -133,51 +159,54 @@ def transcribe_loop():
                 if ntext and ntext in recent_texts:   # 重叠窗口带来的重复
                     continue
                 recent_texts.append(ntext)
+                n_kept += 1
                 say(f"[{info.language}] {text}")
                 trans_queue.put((text, info.language))
                 new_end = max(new_end, abs_end)
             emitted_until = max(emitted_until, new_end)
+            if DEBUG:
+                say(f"  [dbg] 窗口 rms={rms:.4f} 识别耗时={time.time()-t1:.2f}s 片段 {n_kept}/{n_all} lang={info.language}")
         except Exception as e:
             say(f"识别出错: {e}")
+        # 自适应节奏:识别越快,出字幕越及时;同时避免空转烧 CPU
+        elapsed = time.time() - t0
+        time.sleep(max(MIN_STEP_SEC, STEP_SEC - elapsed))
 
 
-# ---------------- 本地翻译(CTranslate2 + NLLB,完全离线) ----------------
-class LocalTranslator:
-    """日/英/韩 -> 简中,本地 NLLB CT2 模型。"""
-    LANG = {"ja": "jpn_Jpan", "en": "eng_Latn", "ko": "kor_Hang"}
-
-    def __init__(self, model_dir):
-        import ctranslate2
-        from tokenizers import Tokenizer
-        self.ct2 = ctranslate2.Translator(model_dir, device="cpu", compute_type="int8")
-        self.tok = Tokenizer.from_file(os.path.join(model_dir, "tokenizer.json"))
-        self.lang_ids = {k: self.tok.token_to_id(v) for k, v in self.LANG.items()}
+# ---------------- 本地翻译(独立子进程,完全离线) ----------------
+# 注:翻译模型放在独立子进程里跑。本机 CTranslate2 在同一进程加载第二个
+# CUDA 模型会导致 cuBLAS 加载失败,拆进程后各自独立;顺带获得崩溃隔离。
+class TranslatorClient:
+    def __init__(self):
+        import json
+        import subprocess
+        self._json = json
+        self.proc = subprocess.Popen(
+            [sys.executable, "-X", "utf8", "-u", os.path.join(BASE_DIR, "translator_process.py")],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, encoding="utf-8", cwd=BASE_DIR,
+        )
+        ready = self.proc.stdout.readline().strip()
+        if ready != "READY":
+            raise RuntimeError(f"翻译子进程启动失败: {ready!r}")
 
     def translate(self, text, lang):
-        src = self.LANG.get(lang)
-        if not src:
-            return text
-        ids = self.tok.encode(text, add_special_tokens=True).ids
-        ids[0] = self.lang_ids[lang]          # 把默认的 eng_Latn 换成实际源语言
-        tokens = [self.tok.id_to_token(i) for i in ids]
-        r = self.ct2.translate_batch(
-            [tokens],
-            target_prefix=[["zho_Hans"]],
-            beam_size=4,
-            max_decoding_length=128,
-            repetition_penalty=1.2,
-        )
-        hyp = r[0].hypotheses[0]
-        if hyp and hyp[0] == "zho_Hans":
-            hyp = hyp[1:]
-        ids = [self.tok.token_to_id(p) for p in hyp]
-        out = self.tok.decode(ids, skip_special_tokens=True).strip()
-        return out.replace("潤", "润")
+        req = self._json.dumps({"text": text, "lang": lang}, ensure_ascii=False)
+        self.proc.stdin.write(req + "\n")
+        self.proc.stdin.flush()
+        resp = self._json.loads(self.proc.stdout.readline())
+        return resp.get("zh", "(翻译失败)")
+
+    def close(self):
+        try:
+            self.proc.terminate()
+        except Exception:
+            pass
 
 
 def translate_loop():
-    say("      加载本地翻译模型(首次约十几秒) ...")
-    translator = LocalTranslator(NLLB_DIR)
+    say("      启动本地翻译子进程 ...")
+    translator = TranslatorClient()
     say("TRANSLATOR READY")
     while not stop_event.is_set():
         try:
@@ -255,8 +284,8 @@ def make_overlay():
 
 
 def main():
-    print("[3/3] 启动翻译线程与字幕界面 ...")
-    print("      播放日语或英语音频即可看到中文字幕。")
+    say("[3/3] 启动翻译线程与字幕界面 ...")
+    say("      播放日语或英语音频即可看到中文字幕。")
     for target in (capture_thread, transcribe_loop, translate_loop):
         threading.Thread(target=target, daemon=True).start()
     make_overlay().mainloop()

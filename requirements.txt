@@ -3,3 +3,5 @@ numpy
 faster-whisper
 ctranslate2
 tokenizers
+nvidia-cublas-cu12
+nvidia-cudnn-cu12
