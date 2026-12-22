@@ -44,7 +44,7 @@ DISPLAY_LINES = 2    # 字幕窗保留的行数
 FONT = ("Microsoft YaHei UI", 18)
 FONT_SMALL = ("Microsoft YaHei UI", 11)
 
-MODEL = sys.argv[1] if len(sys.argv) > 1 else "small"
+MODEL = sys.argv[1] if len(sys.argv) > 1 else None  # 缺省:GPU 用 medium,CPU 用 small
 LANG_OVERRIDE = sys.argv[2] if len(sys.argv) > 2 else None  # 如 en / ja,强制识别语言
 DEBUG = os.environ.get("CAPTION_DEBUG") == "1"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -53,6 +53,8 @@ NLLB_DIR = os.path.join(BASE_DIR, "models", "nllb-ct2")
 # 优先用 GPU;可用环境变量 CAPTION_DEVICE=cpu 强制 CPU
 DEVICE = os.environ.get("CAPTION_DEVICE") or ("cuda" if ctranslate2.get_cuda_device_count() > 0 else "cpu")
 WHISPER_CT = "int8_float16" if DEVICE == "cuda" else "int8"
+if MODEL is None:
+    MODEL = "medium" if DEVICE == "cuda" else "small"
 
 # ---------------- 语音识别 ----------------
 say_lock = threading.Lock()

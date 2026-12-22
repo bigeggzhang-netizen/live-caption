@@ -13,9 +13,9 @@
 ## 参数
 
 ```bat
-run.bat            默认 small 模型(速度与质量平衡)、自动检测语言
+run.bat            默认模型(GPU: medium / CPU: small),自动检测语言
 run.bat base       更快,质量略降
-run.bat medium     更准,更吃 CPU,延迟会增加
+run.bat large-v3   最准,需要更大显存
 run.bat small ja   强制按日语识别(内容语种单一时更稳)
 run.bat small en   强制按英语识别
 ```
